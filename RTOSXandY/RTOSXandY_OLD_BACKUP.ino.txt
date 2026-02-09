@@ -1,0 +1,747 @@
+// =====================================================================
+// ESP32 Dual-Axis Cartesian Robot - Complete RTOS Integration
+// X: Stepper (homes once at startup)
+// Y: DC Motor with PID (homes after each product placement)
+// Core 0: X motion, Homing (one-shot), Supervisor
+// Core 1: Y PID (continuous, highest priority)
+// =====================================================================
+
+#include <Arduino.h>
+#include <PID_v1.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+
+// ===================== ENUMS (MUST BE FIRST) =====================
+enum PartType { PART_BASE, PART_LID };
+enum PartColor { COLOR_WHITE, COLOR_BLACK };
+
+// ===================== RTOS Objects =====================
+QueueHandle_t xCmdQueue, yCmdQueue;
+EventGroupHandle_t axisEvents;
+
+#define BIT_Y_HOMING    (1<<0)
+#define BIT_Y_READY     (1<<1)
+#define BIT_X_HOMING    (1<<2)
+#define BIT_X_READY     (1<<3)
+#define BIT_Y_AT_TARGET (1<<4)
+#define BIT_X_AT_TARGET (1<<5)
+#define BIT_X_BUSY      (1<<6)
+#define BIT_Y_BUSY      (1<<7)
+
+// ===================== Axis Command =====================
+struct AxisCmd {
+  enum Type { MoveTo, Home, Stop } type;
+  float targetMM;
+};
+
+// ===================== X-AXIS (STEPPER) CONFIGURATION =====================
+#define X_STEP_PIN   12
+#define X_DIR_PIN    14
+#define X_LIMIT_PIN  17    // Active-LOW
+
+#define STEP_DELAY_US 100
+
+#define LEAD_SCREW_PITCH_MM   2.0
+#define LEAD_SCREW_STARTS     4
+#define LEAD_SCREW_LEAD_MM    (LEAD_SCREW_PITCH_MM * LEAD_SCREW_STARTS)  // 8mm
+#define STEPS_PER_REVOLUTION  3200
+#define STEPS_PER_MM          (STEPS_PER_REVOLUTION / LEAD_SCREW_LEAD_MM) // 400 steps/mm
+
+// X positions
+const float X_PICKUP_ABS = 355.71;
+const float X_BLACK_SLOT_OFFSETS[4] = {122.915, 187.915, 122.915, 187.915};
+const float X_WHITE_SLOT_OFFSETS[4] = {122.915, 187.915, 122.915, 187.915};
+const float X_TEMP_SLOT_OFFSETS[8]  = {
+  283.040, 283.040, 283.040, 283.040, // black temp 0..3
+  343.040, 343.040, 343.040, 343.040  // white temp 4..7
+};
+
+// X storage arrays
+int x_black_storage[4]   = {0,0,0,0};
+int x_white_storage[4]   = {0,0,0,0};
+int x_black_assembled[4] = {0,0,0,0};
+int x_white_assembled[4] = {0,0,0,0};
+int x_temp_lid_storage[8] = {0,0,0,0,0,0,0,0};
+int x_temp_lid_color[8]   = {0,0,0,0,0,0,0,0}; // 0=BLACK, 1=WHITE
+
+float xCurrentPosMM = 0.0;
+bool xIsHomed = false;
+
+// ===================== Y-AXIS (DC MOTOR + PID) CONFIGURATION =====================
+const int Y_PWM_PIN   = 25;
+const int Y_DIR1_PIN  = 23;
+const int Y_DIR2_PIN  = 4;
+const int Y_ENC_A     = 32;
+const int Y_ENC_B     = 33;
+const int Y_LIMIT_PIN = 16;   // Active LOW
+
+const int Y_PWM_FREQ = 20000;
+const int Y_PWM_RESOLUTION = 8;
+const int Y_MAX_PWM = 191;
+const int Y_MIN_PWM = 40;
+
+const float Y_PULSES_PER_MM = 52.3898;
+const float Y_MM_PER_PULSE  = 1.0 / Y_PULSES_PER_MM;
+
+double Y_Kp = 50.0, Y_Ki = 0.0, Y_Kd = 0.0;
+double yPidInput = 0.0, yPidOutput = 0.0, yPidSetpoint = 0.0;
+PID yPID(&yPidInput, &yPidOutput, &yPidSetpoint, Y_Kp, Y_Ki, Y_Kd, DIRECT);
+
+const float Y_ERROR_TOLERANCE_MM = 1.0;
+const unsigned long Y_CONTROL_INTERVAL_MS = 10;
+const unsigned long Y_SETTLING_TIME_MS    = 500;
+const int Y_HOMING_PWM = 180;
+const unsigned long Y_HOMING_SETTLE_MS = 1000;
+
+// Y positions
+const float Y_PICKUP_POS = 148.5;
+const float Y_BLACK_BASE_POS[4] = {73.0, 73.0, 123.0, 123.0};
+const float Y_WHITE_BASE_POS[4] = {256.0, 256.0, 191.0, 191.0};
+const float Y_BLACK_TEMP_POS[4] = {88.0, 150.0, 210.0, 272.5};
+const float Y_WHITE_TEMP_POS[4] = {67.0, 110.0, 174.0, 235.0};
+
+volatile long yEncoderCount = 0;
+float yCurrentPosMM = 0.0, yLastPosMM = 0.0, yVelocity = 0.0;
+float yErrorMM = 0.0;
+bool yIsHomed = false;
+unsigned long yLastControlTime = 0;
+bool yIsSettled = false;
+unsigned long ySettledStart = 0
+
+;
+
+//NEW code for y axis//
+// =====================================================================
+// P Position Control + Storage/Assembly Supervisor - ESP32 (Single Axis)
+// Flow: auto-home -> pickup (148.5) -> storage/assembly -> auto-home
+// Added delays + clear Serial tracing; keeps your P-only PID intact
+// =====================================================================
+
+#include <PID_v1.h>
+
+// ===================== PIN DEFINITIONS =====================
+const int PWM_PIN   = 25;
+const int DIR1_PIN  = 23;
+const int DIR2_PIN  = 4;
+const int ENC_A     = 32;
+const int ENC_B     = 33;
+const int LIMIT_PIN = 16;   // Active LOW
+
+// ===================== PWM CONFIGURATION =====================
+const int Y_PWM_FREQ = 20000;      // 20 kHz
+const int Y_PWM_RESOLUTION = 8;    // 8-bit
+const int Y_MAX_PWM = 191;         // ~75% duty
+const int Y_MIN_PWM = 40;
+
+// ===================== ENCODER CONFIGURATION =====================
+const float Y_PULSES_PER_MM = 52.3898;
+const float Y_MM_PER_PULSE  = 1.0 / Y_PULSES_PER_MM;
+
+// ===================== P-ONLY PID GAINS =====================
+double Y_Kp = 50.0, Y_Ki = 0.0, Y_Kd = 0.0;
+double yPidInput = 0.0, yPidOutput = 0.0, yPidSetpoint = 0.0;
+PID yMyPID(&yPidInput, &yPidOutput, &yPidSetpoint, Y_Kp, Y_Ki, Y_Kd, DIRECT);
+
+// ===================== CONTROL PARAMETERS =====================
+const float Y_ERROR_TOLERANCE_MM = 1.0;
+const unsigned long Y_CONTROL_INTERVAL_MS = 10;
+const unsigned long Y_SETTLING_TIME_MS    = 500;
+
+// ===================== HOMING PARAMETERS =====================
+const int Y_HOMING_PWM = 180;
+const unsigned long Y_HOMING_SETTLE_MS = 1000;
+
+// ===================== TRACE DELAYS =====================
+const unsigned long Y_DELAY_AFTER_HOME_MS   = 500;
+const unsigned long Y_DELAY_AT_PICKUP_MS    = 400;
+const unsigned long Y_DELAY_AT_STORAGE_MS   = 400;
+const unsigned long Y_DELAY_AT_ASSEMBLY_MS  = 500;
+
+// ===================== GLOBALS =====================
+volatile long yEncoderCount = 0;
+unsigned long yLastControlTime = 0;
+float yCurrentPositionMM = 0.0, yErrorMM = 0.0;
+float yVelocity = 0.0, yLastPositionMM = 0.0;
+bool yIsSettled = false, yIsHomed = false;
+unsigned long ySettledStartTime = 0;
+
+enum SystemState { STATE_IDLE, STATE_HOMING, STATE_HOMING_SETTLE, STATE_MOVING_TO_TARGET, STATE_AT_TARGET };
+SystemState currentState = STATE_IDLE;
+
+// ===================== SUPERVISORY LOGIC =====================
+// All positions measured from HOME = 0 mm
+const float Y_PICKUP_POS = 148.5;
+
+const float Y_BLACK_BASE_POS[4] = {73.0, 73.0, 123.0,123.0};
+const float Y_WHITE_BASE_POS[4] = {256,256,191,191};
+
+const float Y_BLACK_TEMP_POS[4] = {88.0, 150.0, 210.0, 272.5};
+const float Y_WHITE_TEMP_POS[4] = {67.0, 110.0, 174.0, 235.0};
+
+struct BaseSlot { bool occupied=false; bool assembled=false; float posMM=0.0; };
+struct LidSlot  { bool occupied=false; float posMM=0.0; };
+
+BaseSlot whiteBaseSlots[4], blackBaseSlots[4];
+LidSlot  whiteTempLidSlots[4], blackTempLidSlots[4];
+
+enum PartType  { PART_BASE, PART_LID };
+enum PartColor { COLOR_WHITE, COLOR_BLACK };
+enum JobPhase  { PHASE_NONE, PHASE_GO_PICKUP, PHASE_STORE_BASE, PHASE_STORE_LID_TEMP, PHASE_ASSEMBLE_FROM_INPUT, PHASE_FETCH_LID_FROM_TEMP, PHASE_ASSEMBLE_TO_BASE };
+
+struct Job {
+  bool active=false;
+  PartType type;
+  PartColor color;
+  JobPhase phase=PHASE_NONE;
+  int slotIndex=-1;     // base or temp slot index depending on phase
+  float targetMM=0.0;   // current move target
+} job;
+
+// ===================== ENCODER ISR (4x quadrature) =====================
+void IRAM_ATTR yEncoderISR_A(){ int a=digitalRead(ENC_A), b=digitalRead(ENC_B); if(a==b) yEncoderCount--; else yEncoderCount++; }
+void IRAM_ATTR yEncoderISR_B(){ int a=digitalRead(ENC_A), b=digitalRead(ENC_B); if(a==b) yEncoderCount++; else yEncoderCount--; }
+
+// ===================== MOTOR CONTROL =====================
+void yMotorClockwise(int v){ digitalWrite(DIR1_PIN,LOW);  digitalWrite(DIR2_PIN,HIGH); ledcWrite(PWM_PIN,constrain(v,0,Y_MAX_PWM)); }
+void yMotorCounterClockwise(int v){ digitalWrite(DIR1_PIN,HIGH); digitalWrite(DIR2_PIN,LOW);  ledcWrite(PWM_PIN,constrain(v,0,Y_MAX_PWM)); }
+void yMotorStop(){ digitalWrite(DIR1_PIN,LOW); digitalWrite(DIR2_PIN,LOW); ledcWrite(PWM_PIN,0); }
+
+// ===================== LIMIT SWITCH (debounced) =====================
+const int DEBOUNCE_SAMPLES = 5;
+const unsigned long DEBOUNCE_DELAY = 2;
+bool yLimitHit(){
+  int lowCount=0;
+  for(int i=0;i<DEBOUNCE_SAMPLES;i++){ if(digitalRead(LIMIT_PIN)==LOW) lowCount++; delay(DEBOUNCE_DELAY); }
+  return (lowCount==DEBOUNCE_SAMPLES);
+}
+
+// ===================== PID UTILITIES =====================
+void ySetupPID(){ yMyPID.SetOutputLimits(-Y_MAX_PWM,Y_MAX_PWM); yMyPID.SetSampleTime(Y_CONTROL_INTERVAL_MS); yMyPID.SetMode(AUTOMATIC); }
+void yResetPID(){ yMyPID.SetMode(MANUAL); yPidOutput=0; yMyPID.SetMode(AUTOMATIC); yVelocity=0.0; yLastPositionMM=0.0; }
+void yUpdatePIDTunings(){ yMyPID.SetTunings(Y_Kp,Y_Ki,Y_Kd); }
+
+// ===================== HOMING =====================
+void startHoming(){ Serial.println("\n>>> START HOMING"); currentState=STATE_HOMING; yIsHomed=false; }
+void performHoming(){
+  static unsigned long settleStart=0;
+  if(currentState==STATE_HOMING){
+    if(yLimitHit()){ yMotorStop(); settleStart=millis(); currentState=STATE_HOMING_SETTLE; }
+    else yMotorCounterClockwise(Y_HOMING_PWM);
+  } else if(currentState==STATE_HOMING_SETTLE){
+    if(millis()-settleStart>=Y_HOMING_SETTLE_MS){
+      noInterrupts(); yEncoderCount=0; interrupts();
+      yMotorStop(); yIsHomed=true; currentState=STATE_IDLE;
+      Serial.println("HOMING COMPLETE (encoder=0)");
+      delay(Y_DELAY_AFTER_HOME_MS);
+    }
+  }
+}
+
+// ===================== MOTION (closed-loop P control) =====================
+void yMoveTo(float mm){
+  if(!yIsHomed){ startHoming(); return; }
+  yPidSetpoint=mm;
+  Serial.print(">>> MoveTo "); Serial.print(mm,1); Serial.println(" mm");
+  currentState=STATE_MOVING_TO_TARGET;
+  yResetPID(); yIsSettled=false; ySettledStartTime=0; yLastControlTime=millis();
+}
+
+void yPositionControlStep(){
+  unsigned long now=millis(); float dt=(now-yLastControlTime)/1000.0; if(dt<=0) dt=0.01; yLastControlTime=now;
+  noInterrupts(); long pulses=yEncoderCount; interrupts(); yCurrentPositionMM=pulses*Y_MM_PER_PULSE;
+  yPidInput=yCurrentPositionMM; yErrorMM=yPidSetpoint-yPidInput;
+  yVelocity=(yCurrentPositionMM-yLastPositionMM)/dt; yLastPositionMM=yCurrentPositionMM;
+
+  if(abs(yErrorMM)<=Y_ERROR_TOLERANCE_MM){
+    if(!yIsSettled){
+      if(ySettledStartTime==0) ySettledStartTime=now;
+      else if(now-ySettledStartTime>=Y_SETTLING_TIME_MS){
+        yIsSettled=true; currentState=STATE_AT_TARGET; yMotorStop();
+        onMoveSettled(); return;
+      }
+    }
+  } else ySettledStartTime=0;
+
+  yMyPID.Compute();
+  int pwmValue=abs((int)yPidOutput);
+  if(pwmValue>0 && pwmValue<Y_MIN_PWM && abs(yErrorMM)>Y_ERROR_TOLERANCE_MM/2) pwmValue=Y_MIN_PWM;
+
+  if(abs(yErrorMM)<=Y_ERROR_TOLERANCE_MM/2) yMotorStop();
+  else if(yPidOutput>0) yMotorClockwise(pwmValue);
+  else yMotorCounterClockwise(pwmValue);
+}
+
+// ===================== STORAGE HELPERS =====================
+int xFindFirstEmptyBaseSlot(PartColor c){ BaseSlot* arr=(c==COLOR_WHITE)?whiteBaseSlots:blackBaseSlots; for(int i=0;i<4;i++) if(!arr[i].occupied) return i; return -1; }
+int xFindFirstUnassembledBaseSlot(PartColor c){ BaseSlot* arr=(c==COLOR_WHITE)?whiteBaseSlots:blackBaseSlots; for(int i=0;i<4;i++) if(arr[i].occupied && !arr[i].assembled) return i; return -1; }
+int xFindFirstEmptyTempLidSlot(PartColor c){ LidSlot* arr=(c==COLOR_WHITE)?whiteTempLidSlots:blackTempLidSlots; for(int i=0;i<4;i++) if(!arr[i].occupied) return i; return -1; }
+int xFindFirstOccupiedTempLid(PartColor c){ LidSlot* arr=(c==COLOR_WHITE)?whiteTempLidSlots:blackTempLidSlots; for(int i=0;i<4;i++) if(arr[i].occupied) return i; return -1; }
+
+void xMarkBaseStored(PartColor c,int idx){ BaseSlot* arr=(c==COLOR_WHITE)?whiteBaseSlots:blackBaseSlots; arr[idx].occupied=true; arr[idx].assembled=false; }
+void xMarkBaseAssembled(PartColor c,int idx){ BaseSlot* arr=(c==COLOR_WHITE)?whiteBaseSlots:blackBaseSlots; arr[idx].assembled=true; }
+void xSetTempLid(PartColor c,int idx,bool occ){ LidSlot* arr=(c==COLOR_WHITE)?whiteTempLidSlots:blackTempLidSlots; arr[idx].occupied=occ; }
+
+// ===================== JOB FLOW =====================
+void startJob(PartType t, PartColor c){
+  job = {};
+  job.active = true;
+  job.type   = t;
+  job.color  = c;
+  job.phase  = PHASE_GO_PICKUP;
+  job.targetMM = Y_PICKUP_POS;
+
+  Serial.println("\n=== JOB START ===");
+  Serial.print("Part: "); Serial.print(t==PART_BASE?"BASE":"LID");
+  Serial.print(" | Color: "); Serial.println(c==COLOR_WHITE?"WHITE":"BLACK");
+
+  if(!yIsHomed) startHoming(); else yMoveTo(Y_PICKUP_POS);
+}
+
+void onMoveSettled(){
+  if(!job.active){ currentState=STATE_IDLE; return; }
+
+  switch(job.phase){
+
+    case PHASE_GO_PICKUP: {
+      Serial.println("[Pickup] Arrived at 148.5 mm");
+      delay(Y_DELAY_AT_PICKUP_MS);
+
+      if(job.type==PART_BASE){
+        int baseSlot = xFindFirstEmptyBaseSlot(job.color);
+        if(baseSlot<0){ Serial.println("No empty base slot. Homing."); startHoming(); job.active=false; return; }
+        job.slotIndex = baseSlot;
+        job.phase     = PHASE_STORE_BASE;
+        job.targetMM  = (job.color==COLOR_WHITE)? Y_WHITE_BASE_POS[baseSlot] : Y_BLACK_BASE_POS[baseSlot];
+        Serial.print("[Decision] Store BASE at slot "); Serial.print(baseSlot);
+        Serial.print(" ("); Serial.print(job.targetMM,1); Serial.println(" mm)");
+        yMoveTo(job.targetMM);
+      } else { // PART_LID
+        int baseIdx = xFindFirstUnassembledBaseSlot(job.color);
+        if(baseIdx>=0){
+          job.slotIndex = baseIdx;
+          job.phase     = PHASE_ASSEMBLE_FROM_INPUT;
+          job.targetMM  = (job.color==COLOR_WHITE)? Y_WHITE_BASE_POS[baseIdx] : Y_BLACK_BASE_POS[baseIdx];
+          Serial.print("[Decision] Assemble LID from INPUT onto base slot "); Serial.print(baseIdx);
+          Serial.print(" ("); Serial.print(job.targetMM,1); Serial.println(" mm)");
+          yMoveTo(job.targetMM);
+        } else {
+          int tempIdx = xFindFirstEmptyTempLidSlot(job.color);
+          if(tempIdx<0){ Serial.println("No empty temp lid slot. Homing."); startHoming(); job.active=false; return; }
+          job.slotIndex = tempIdx;
+          job.phase     = PHASE_STORE_LID_TEMP;
+          job.targetMM  = (job.color==COLOR_WHITE)? Y_WHITE_TEMP_POS[tempIdx] : Y_BLACK_TEMP_POS[tempIdx];
+          Serial.print("[Decision] Store LID in TEMP slot "); Serial.print(tempIdx);
+          Serial.print(" ("); Serial.print(job.targetMM,1); Serial.println(" mm)");
+          yMoveTo(job.targetMM);
+        }
+      }
+    } break;
+
+    case PHASE_STORE_BASE: {
+      Serial.print("[Action] Placing BASE at slot "); Serial.println(job.slotIndex);
+      delay(Y_DELAY_AT_STORAGE_MS);
+      xMarkBaseStored(job.color, job.slotIndex);
+      Serial.println("[Result] BASE stored.");
+
+      int tempIdx = xFindFirstOccupiedTempLid(job.color);
+      if(tempIdx>=0){
+        job.phase     = PHASE_FETCH_LID_FROM_TEMP;
+        job.slotIndex = tempIdx;
+        job.targetMM  = (job.color==COLOR_WHITE)? Y_WHITE_TEMP_POS[tempIdx] : Y_BLACK_TEMP_POS[tempIdx];
+        Serial.print("[Exception] Lid exists in TEMP. Fetch from slot "); Serial.print(tempIdx);
+        Serial.print(" ("); Serial.print(job.targetMM,1); Serial.println(" mm) — skipping homing.");
+        yMoveTo(job.targetMM);
+      } else {
+        Serial.println("[Next] No lid in TEMP. Homing.");
+        startHoming(); job.active=false;
+      }
+    } break;
+
+    case PHASE_STORE_LID_TEMP: {
+      Serial.print("[Action] Placing LID in TEMP slot "); Serial.println(job.slotIndex);
+      delay(Y_DELAY_AT_STORAGE_MS);
+      xSetTempLid(job.color, job.slotIndex, true);
+      Serial.println("[Result] LID stored in TEMP.");
+      Serial.println("[Next] Homing.");
+      startHoming(); job.active=false;
+    } break;
+
+    case PHASE_FETCH_LID_FROM_TEMP: {
+      Serial.print("[Action] Fetching LID from TEMP slot "); Serial.println(job.slotIndex);
+      delay(Y_DELAY_AT_STORAGE_MS);
+      xSetTempLid(job.color, job.slotIndex, false);
+      int baseIdx = xFindFirstUnassembledBaseSlot(job.color);
+      if(baseIdx<0){ Serial.println("[Error] No unassembled base found. Homing."); startHoming(); job.active=false; return; }
+      job.slotIndex = baseIdx;
+      job.phase     = PHASE_ASSEMBLE_TO_BASE;
+      job.targetMM  = (job.color==COLOR_WHITE)? Y_WHITE_BASE_POS[baseIdx] : Y_BLACK_BASE_POS[baseIdx];
+      Serial.print("[Next] Go assemble onto base slot "); Serial.print(baseIdx);
+      Serial.print(" ("); Serial.print(job.targetMM,1); Serial.println(" mm)");
+      yMoveTo(job.targetMM);
+    } break;
+
+    case PHASE_ASSEMBLE_FROM_INPUT: {
+      Serial.print("[Action] Assembling LID (from INPUT) onto base slot "); Serial.println(job.slotIndex);
+      delay(Y_DELAY_AT_ASSEMBLY_MS);
+      xMarkBaseAssembled(job.color, job.slotIndex);
+      Serial.println("[Result] Base assembled.");
+      Serial.println("[Next] Homing.");
+      startHoming(); job.active=false;
+    } break;
+
+    case PHASE_ASSEMBLE_TO_BASE: {
+      Serial.print("[Action] Assembling LID (from TEMP) onto base slot "); Serial.println(job.slotIndex);
+      delay(Y_DELAY_AT_ASSEMBLY_MS);
+      xMarkBaseAssembled(job.color, job.slotIndex);
+      Serial.println("[Result] Base assembled.");
+      Serial.println("[Next] Homing.");
+      startHoming(); job.active=false;
+    } break;
+
+    default:
+      Serial.println("[Supervisor] Unknown phase. Stopping.");
+      currentState=STATE_IDLE; job.active=false; break;
+  }
+}
+
+// ===================== STATUS PRINT (your original style) =====================
+unsigned long lastPrintTime = 0;
+const unsigned long PRINT_INTERVAL_MS = 100;
+
+void printStatus(){
+  if (currentState != STATE_MOVING_TO_TARGET && currentState != STATE_AT_TARGET) return;
+  unsigned long now = millis();
+  if (now - lastPrintTime < PRINT_INTERVAL_MS) return;
+  lastPrintTime = now;
+
+  noInterrupts(); long pulses = yEncoderCount; interrupts();
+  Serial.print("Pos: ");    Serial.print(yCurrentPositionMM, 2);
+  Serial.print(" mm | Target: "); Serial.print(yPidSetpoint, 2);
+  Serial.print(" mm | Error: ");  Serial.print(yErrorMM, 3);
+  Serial.print(" mm | Vel: ");    Serial.print(yVelocity, 1);
+  Serial.print(" mm/s | PWM: ");  Serial.println((int)yPidOutput);
+}
+
+// ===================== FINAL RESULTS (optional call sites) =====================
+void printFinalResults(){
+  Serial.println("\n========================================");
+  Serial.println("         POSITION CONTROL COMPLETE      ");
+  Serial.println("========================================");
+
+  noInterrupts(); long finalPulses = yEncoderCount; interrupts();
+  float finalPositionMM = finalPulses * Y_MM_PER_PULSE;
+  float finalErrorMM    = yPidSetpoint - finalPositionMM;
+
+  Serial.print("Target Position:    "); Serial.print(yPidSetpoint, 2); Serial.println(" mm");
+  Serial.print("Final Position:     "); Serial.print(finalPositionMM, 2); Serial.println(" mm");
+  Serial.print("Final Error:        "); Serial.print(finalErrorMM, 3); Serial.println(" mm");
+  Serial.print("Kp = "); Serial.println(Y_Kp, 3);
+  Serial.println("========================================\n");
+}
+
+// ===================== SIMPLE COMMANDS =====================
+String readLineTrimmed(){
+  String line = Serial.readStringUntil('\n');
+  line.trim(); line.toLowerCase();
+  return line;
+}
+
+void printMenu(){
+  Serial.println("\n---------- COMMANDS ----------");
+  Serial.println("Type exactly: 'white base', 'black base', 'white lid', 'black lid'");
+  Serial.println("'home'   - Force homing");
+  Serial.println("'status' - Print storage/assembly state");
+  Serial.println("'reset'  - Clear storage arrays");
+  Serial.println("------------------------------\n");
+}
+
+void printArrays(){
+  Serial.println("\n--- STORAGE STATE ---");
+  Serial.println("White bases:");
+  for(int i=0;i<4;i++){
+    Serial.print("  ["); Serial.print(i); Serial.print("] pos "); Serial.print(Y_WHITE_BASE_POS[i],1);
+    Serial.print(" | occ "); Serial.print(whiteBaseSlots[i].occupied);
+    Serial.print(" | asm "); Serial.println(whiteBaseSlots[i].assembled);
+  }
+  Serial.println("Black bases:");
+  for(int i=0;i<4;i++){
+    Serial.print("  ["); Serial.print(i); Serial.print("] pos "); Serial.print(Y_BLACK_BASE_POS[i],1);
+    Serial.print(" | occ "); Serial.print(blackBaseSlots[i].occupied);
+    Serial.print(" | asm "); Serial.println(blackBaseSlots[i].assembled);
+  }
+  Serial.println("White temp lids:");
+  for(int i=0;i<4;i++){
+    Serial.print("  ["); Serial.print(i); Serial.print("] pos "); Serial.print(Y_WHITE_TEMP_POS[i],1);
+    Serial.print(" | occ "); Serial.println(whiteTempLidSlots[i].occupied);
+  }
+  Serial.println("Black temp lids:");
+  for(int i=0;i<4;i++){
+    Serial.print("  ["); Serial.print(i); Serial.print("] pos "); Serial.print(Y_BLACK_TEMP_POS[i],1);
+    Serial.print(" | occ "); Serial.println(blackTempLidSlots[i].occupied);
+  }
+  Serial.println("----------------------\n");
+}
+
+void processCommands(){
+  if(!Serial.available()) return;
+  String cmd = readLineTrimmed();
+  if(cmd.length()==0) return;
+
+  if(cmd=="white base"){
+    if(!xIsHomed) startHoming(); else startJob(PART_BASE, COLOR_WHITE);
+  } else if(cmd=="black base"){
+    if(!xIsHomed) startHoming(); else startJob(PART_BASE, COLOR_BLACK);
+  } else if(cmd=="white lid"){
+    if(!xIsHomed) startHoming(); else startJob(PART_LID, COLOR_WHITE);
+  } else if(cmd=="black lid"){
+    if(!xIsHomed) startHoming(); else startJob(PART_LID, COLOR_BLACK);
+  } else if(cmd=="home"){
+    startHoming();
+  } else if(cmd=="status"){
+    Serial.print("\nHomed: "); Serial.println(xIsHomed);
+    Serial.print("State: "); Serial.println(currentState);
+    printArrays();
+  } else if(cmd=="reset"){
+    for(int i=0;i<4;i++){
+      whiteBaseSlots[i] = BaseSlot{}; blackBaseSlots[i] = BaseSlot{};
+      whiteBaseSlots[i].posMM = Y_WHITE_BASE_POS[i]; blackBaseSlots[i].posMM = Y_BLACK_BASE_POS[i];
+      whiteTempLidSlots[i] = LidSlot{}; blackTempLidSlots[i] = LidSlot{};
+      whiteTempLidSlots[i].posMM = Y_WHITE_TEMP_POS[i]; blackTempLidSlots[i].posMM = Y_BLACK_TEMP_POS[i];
+    }
+    Serial.println("Storage arrays reset.");
+  } else {
+    Serial.print("Unknown command: "); Serial.println(cmd);
+    printMenu();
+  }
+}
+
+// --- X Motion Task (Core 0) ---
+void xMotionTask(void*){
+  pinMode(X_STEP_PIN, OUTPUT);
+  pinMode(X_DIR_PIN, OUTPUT);
+  pinMode(X_LIMIT_PIN, INPUT_PULLUP);
+
+  // Reset arrays
+  for(int i=0;i<4;i++){ x_black_storage[i]=0; x_white_storage[i]=0; x_black_assembled[i]=0; x_white_assembled[i]=0; }
+  for(int i=0;i<8;i++){ x_temp_lid_storage[i]=0; x_temp_lid_color[i]=0; }
+
+  // Wait for homing to complete (done by homingTask)
+  xEventGroupWaitBits(axisEvents, BIT_X_READY, pdFALSE, pdTRUE, portMAX_DELAY);
+
+  // Move to pickup
+  xMoveTo(X_PICKUP_ABS);
+
+  AxisCmd cmd;
+  for(;;){
+    if(xQueueReceive(xCmdQueue, &cmd, pdMS_TO_TICKS(5)) == pdPASS){
+      if(cmd.type==AxisCmd::Home){
+        Serial.println("[X] Home command ignored after startup.");
+      } else if(cmd.type==AxisCmd::MoveTo){
+        xEventGroupClearBits(axisEvents, BIT_X_AT_TARGET);
+        xMoveTo(cmd.targetMM);
+      } else if(cmd.type==AxisCmd::Stop){
+        // Stepper stop = no pulses; nothing to do
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
+// --- Y PID Task (Core 1, highest priority) ---
+void yPidTask(void*){
+  pinMode(Y_DIR1_PIN,OUTPUT); pinMode(Y_DIR2_PIN,OUTPUT);
+  digitalWrite(Y_DIR1_PIN,LOW); digitalWrite(Y_DIR2_PIN,LOW);
+  ledcAttach(Y_PWM_PIN, Y_PWM_FREQ, Y_PWM_RESOLUTION);
+  ledcWrite(Y_PWM_PIN, 0);
+  pinMode(Y_ENC_A,INPUT_PULLUP); pinMode(Y_ENC_B,INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(Y_ENC_A), yEncoderISR_A, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(Y_ENC_B), yEncoderISR_B, CHANGE);
+  pinMode(Y_LIMIT_PIN,INPUT_PULLUP);
+  ySetupPID();
+  yLastControlTime = millis();
+  xEventGroupSetBits(axisEvents, BIT_Y_READY);
+  AxisCmd cmd;
+  for(;;){
+    if(xQueueReceive(yCmdQueue, &cmd, 0) == pdTRUE){
+      if(cmd.type == AxisCmd::Home){
+        EventBits_t b = xEventGroupGetBits(axisEvents);
+        if(b & BIT_Y_BUSY){
+          Serial.println("[Y] Home ignored: Y busy.");
+        } else {
+          xEventGroupSetBits(axisEvents, BIT_Y_HOMING | BIT_Y_BUSY);
+          yMotorCounterClockwise(Y_HOMING_PWM);
+          while(!yLimitHit()){
+            yPositionControlStep();
+            vTaskDelay(pdMS_TO_TICKS(2));
+          }
+          yMotorStop();
+          vTaskDelay(pdMS_TO_TICKS(Y_HOMING_SETTLE_MS));
+          noInterrupts(); yEncoderCount=0; interrupts();
+          yCurrentPosMM = 0.0;
+          yPidSetpoint  = 0.0;
+          yResetPID();
+          yIsHomed = true;
+          xEventGroupClearBits(axisEvents, BIT_Y_HOMING | BIT_Y_BUSY);
+          xEventGroupSetBits(axisEvents, BIT_Y_READY | BIT_Y_AT_TARGET);
+          Serial.println("[Y] HOMING COMPLETE");
+        }
+      }
+      else if(cmd.type == AxisCmd::MoveTo){
+        yPidSetpoint = cmd.targetMM;
+        yResetPID();
+        xEventGroupClearBits(axisEvents, BIT_Y_AT_TARGET);
+        xEventGroupSetBits(axisEvents, BIT_Y_BUSY);
+        Serial.print("[Y] MoveTo "); Serial.print(cmd.targetMM); Serial.println(" mm");
+      }
+      else if(cmd.type == AxisCmd::Stop){
+        yMotorStop();
+        yResetPID();
+        xEventGroupClearBits(axisEvents, BIT_Y_BUSY);
+        Serial.println("[Y] STOP");
+      }
+    }
+    yPositionControlStep();
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
+// --- One-shot Homing Task (Core 0) ---
+void homingTask(void*){
+  // Home X axis (stepper)
+  Serial.println("[HOMING] Homing X...");
+  digitalWrite(X_DIR_PIN, HIGH);
+  while(digitalRead(X_LIMIT_PIN)==HIGH){
+    digitalWrite(X_STEP_PIN, HIGH); delayMicroseconds(STEP_DELAY_US);
+    digitalWrite(X_STEP_PIN, LOW);  delayMicroseconds(STEP_DELAY_US);
+  }
+  xCurrentPosMM = 0.0;
+  xIsHomed = true;
+  xEventGroupSetBits(axisEvents, BIT_X_READY);
+  Serial.println("[HOMING] X homed.");
+
+  // Home Y axis (PID)
+  Serial.println("[HOMING] Homing Y...");
+  yMotorCounterClockwise(Y_HOMING_PWM);
+  while(!yLimitHit()){
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+  yMotorStop();
+  vTaskDelay(pdMS_TO_TICKS(Y_HOMING_SETTLE_MS));
+  noInterrupts(); yEncoderCount=0; interrupts();
+  yCurrentPosMM = 0.0;
+  yPidSetpoint  = 0.0;
+  yResetPID();
+  yIsHomed = true;
+  xEventGroupSetBits(axisEvents, BIT_Y_READY);
+  Serial.println("[HOMING] Y homed.");
+
+  Serial.println("\n[System] Both axes homed. Ready.");
+  vTaskDelete(NULL); // Destroy homingTask after startup
+}
+
+// --- Supervisor Task (Core 0) ---
+void supervisorTask(void*){
+  printMenu();
+  for(;;){
+    if(Serial.available()){
+      String cmd = readLineTrimmed();
+      if(cmd.length()==0) continue;
+      if(cmd=="home"){
+        EventBits_t b = xEventGroupGetBits(axisEvents);
+        if((b & BIT_X_BUSY) || (b & BIT_Y_BUSY)){
+          Serial.println("[CMD] Cannot home: an axis is busy.");
+          continue;
+        }
+        AxisCmd yHome{AxisCmd::Home, 0};
+        xQueueSend(yCmdQueue, &yHome, portMAX_DELAY);
+        Serial.println("[CMD] Homing Y requested.");
+      }
+      else if(cmd=="status"){
+        printStatus();
+      }
+      else if(cmd=="reset"){
+        for(int i=0;i<4;i++){
+          x_white_storage[i]=0; x_black_storage[i]=0;
+          x_white_assembled[i]=0; x_black_assembled[i]=0;
+        }
+        for(int i=0;i<8;i++){ x_temp_lid_storage[i]=0; x_temp_lid_color[i]=0; }
+        Serial.println("[CMD] Storage arrays reset.");
+      }
+      else if(cmd=="white base" || cmd=="black base" || cmd=="white lid" || cmd=="black lid"){
+        bool isLid = (cmd.indexOf("lid")>=0);
+        PartColor color = (cmd.indexOf("white")>=0) ? COLOR_WHITE : COLOR_BLACK;
+        if(!xIsHomed || !yIsHomed){
+          Serial.println("[CMD] Axes not homed yet—type 'home' first.");
+          continue;
+        }
+        EventBits_t b = xEventGroupGetBits(axisEvents);
+        if((b & BIT_X_BUSY) || (b & BIT_Y_BUSY)){
+          Serial.println("[SUP] Busy—wait for current motion to finish.");
+          continue;
+        }
+        if(!isLid){
+          int baseIdx = xFindFirstEmptyBaseSlot(color);
+          if(baseIdx<0){
+            Serial.println("[SUP] No empty base slot.");
+            continue;
+          }
+          AxisCmd xToBase{AxisCmd::MoveTo, xBaseAbs(color, baseIdx)};
+          AxisCmd yToBase{AxisCmd::MoveTo, yBasePos(color, baseIdx)};
+          xQueueSend(xCmdQueue, &xToBase, portMAX_DELAY);
+          xQueueSend(yCmdQueue, &yToBase, portMAX_DELAY);
+          xMarkBaseStored(color, baseIdx);
+          int tempIdx = xFindFirstTempLid(color);
+          if(tempIdx!=-1){
+            AxisCmd xToTemp{AxisCmd::MoveTo, xTempAbs(color, tempIdx)};
+            xQueueSend(xCmdQueue, &xToTemp, portMAX_DELAY);
+            AxisCmd yBackToBase{AxisCmd::MoveTo, yBasePos(color, baseIdx)};
+            xQueueSend(yCmdQueue, &yBackToBase, portMAX_DELAY);
+            xSetTempLid(color, tempIdx, false);
+            AxisCmd xBackToBase{AxisCmd::MoveTo, xBaseAbs(color, baseIdx)};
+            xQueueSend(xCmdQueue, &xBackToBase, portMAX_DELAY);
+            xMarkBaseAssembled(color, baseIdx);
+            Serial.print("[SUP] ✅ Assembled base+lid at slot "); Serial.println(baseIdx);
+            AxisCmd yHome{AxisCmd::Home, 0};
+            xQueueSend(yCmdQueue, &yHome, portMAX_DELAY);
+          } else {
+            Serial.println("[SUP] Base stored; no lid available.");
+            AxisCmd yHome{AxisCmd::Home, 0};
+            xQueueSend(yCmdQueue, &yHome, portMAX_DELAY);
+          }
+        } else {
+          int baseIdx = xFindFirstUnassembledBaseSlot(color);
+          if(baseIdx!=-1){
+            AxisCmd xToBase{AxisCmd::MoveTo, xBaseAbs(color, baseIdx)};
+            AxisCmd yToBase{AxisCmd::MoveTo, yBasePos(color, baseIdx)};
+            xQueueSend(xCmdQueue, &xToBase, portMAX_DELAY);
+            xQueueSend(yCmdQueue, &yToBase, portMAX_DELAY);
+            xMarkBaseAssembled(color, baseIdx);
+            Serial.print("[SUP] ✅ Lid placed on base slot "); Serial.println(baseIdx);
+            AxisCmd yHome{AxisCmd::Home, 0};
+            xQueueSend(yCmdQueue, &yHome, portMAX_DELAY);
+          } else {
+            int tIdx = xFindFirstEmptyTempSlot(color);
+            if(tIdx<0){
+              Serial.println("[SUP] No space in temp storage for this color.");
+              continue;
+            }
+            xSetTempLid(color, tIdx, true);
+            AxisCmd xToTemp{AxisCmd::MoveTo, xTempAbs(color, tIdx)};
+            xQueueSend(xCmdQueue, &xToTemp, portMAX_DELAY);
+            Serial.print("[SUP] Lid stored temporarily at temp slot "); Serial.println(tIdx);
+            AxisCmd yHome{AxisCmd::Home, 0};
+            xQueueSend(yCmdQueue, &yHome, portMAX_DELAY);
+          }
+        }
+      }
+      else {
+        Serial.print("[CMD] Unknown: "); Serial.println(cmd);
+        printMenu();
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
